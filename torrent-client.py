@@ -1,11 +1,73 @@
-from pathlib import Path
+import json
 import os
+from pathlib import Path
+import re
 from shutil import copytree
 import sys
+from tempfile import NamedTemporaryFile
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import libtorrent as lt
+
+
+def settings_path():
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "LibtorrentWindowsInterface" / "settings.json"
+
+
+def load_destination(path):
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        settings = {}
+    folder = settings.get("destination") if isinstance(settings, dict) else None
+    return folder if isinstance(folder, str) and folder.strip() else str(Path.home() / "Downloads")
+
+
+def save_destination(path, folder):
+    write_state(path, json.dumps({"destination": folder}, ensure_ascii=False).encode("utf-8"))
+
+
+def write_state(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.close()
+            temporary.replace(path)
+        finally:
+            stream.close()
+            temporary.unlink(missing_ok=True)
+
+
+def save_downloads(session, handles, path):
+    for handle in handles:
+        handle.save_resume_data(lt.torrent_handle.save_info_dict | lt.torrent_handle.flush_disk_cache)
+    pending = set(handles)
+    snapshots = {}
+    deadline = time.monotonic() + 10
+    while pending:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("Истекло время ожидания данных о загрузках.")
+        session.wait_for_alert(max(1, int(remaining * 1000)))
+        for alert in session.pop_alerts():
+            if isinstance(alert, lt.save_resume_data_alert):
+                snapshots[alert.handle] = lt.write_resume_data_buf(alert.params)
+                pending.discard(alert.handle)
+            elif isinstance(alert, lt.save_resume_data_failed_alert):
+                raise RuntimeError(alert.message())
+    write_state(path, lt.bencode([snapshots[handle] for handle in handles]))
+
+
+def download_subfolder(params):
+    name = params.ti.name() if params.ti else params.name
+    hashes = params.ti.info_hashes() if params.ti else params.info_hashes
+    identifier = str(hashes.v1 if hashes.has_v1() else hashes.v2)
+    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")[:60].rstrip(" .")
+    return f"{safe_name or 'Torrent'} [{identifier[:12]}]"
 
 
 def open_window():
@@ -24,10 +86,26 @@ def main():
     window = open_window()
     window.title("Торрент-клиент")
     window.geometry("820x650")
-    session = lt.session()
+    session = lt.session({"alert_mask": lt.alert.category_t.status_notification})
     source = tk.StringVar()
-    destination = tk.StringVar(value=str(Path.home() / "Downloads"))
+    preferences = settings_path()
+    resume_path = preferences.with_name("downloads.bencode")
+    destination = tk.StringVar(value=load_destination(preferences))
     downloads = {}
+    rechecking = set()
+
+    def close_window():
+        folder = destination.get().strip()
+        try:
+            if folder:
+                save_destination(preferences, str(Path(folder).expanduser().resolve()))
+            save_downloads(session, list(downloads.values()), resume_path)
+        except (OSError, RuntimeError, ValueError) as error:
+            messagebox.showerror("Сохранение загрузок", f"Не удалось сохранить состояние.\n{error}", parent=window)
+            return
+        window.destroy()
+
+    window.protocol("WM_DELETE_WINDOW", close_window)
 
     def selected_handle():
         selection = table.selection()
@@ -105,7 +183,7 @@ def main():
                 if priorities is None:
                     return
                 params.file_priorities = priorities
-            path = Path(folder).expanduser().resolve()
+            path = Path(folder).expanduser().resolve() / download_subfolder(params)
             path.mkdir(parents=True, exist_ok=True)
             params.save_path = str(path)
             params.flags |= lt.torrent_flags.duplicate_is_error
@@ -113,11 +191,43 @@ def main():
         except (OSError, RuntimeError, ValueError) as error:
             messagebox.showerror("Не удалось добавить торрент", str(error))
             return
-        row = table.insert("", "end", values=(handle.status().name or value, "0%", ""))
-        downloads[row] = handle
+        row = insert_download(handle, value)
         table.selection_set(row)
         table.see(row)
         source.set("")
+        update_details()
+
+    def insert_download(handle, fallback):
+        status = handle.status()
+        row = table.insert("", "end", values=(status.name or fallback, f"{status.progress:.0%}", ""))
+        downloads[row] = handle
+        return row
+
+    def restore_downloads():
+        try:
+            snapshots = lt.bdecode(resume_path.read_bytes())
+            if not isinstance(snapshots, list):
+                raise ValueError("Неверный формат списка загрузок.")
+            for snapshot in snapshots:
+                params = lt.read_resume_data(snapshot)
+                insert_download(session.add_torrent(params), params.name or download_subfolder(params))
+        except FileNotFoundError:
+            return
+        except (OSError, RuntimeError, TypeError, ValueError) as error:
+            messagebox.showerror("Восстановление загрузок", str(error), parent=window)
+
+    def update_tracker():
+        handle = selected_handle()
+        if handle is None:
+            return
+        handle.unset_flags(lt.torrent_flags.auto_managed)
+        if handle.status().has_metadata:
+            rechecking.add(handle)
+            handle.force_recheck()
+            handle.resume()
+        else:
+            handle.resume()
+            handle.force_reannounce()
         update_details()
 
     def change_pause(pause):
@@ -144,7 +254,7 @@ def main():
         handle = selected_handle()
         if handle is None:
             details.set("Выберите торрент, чтобы увидеть подробности.")
-            for button in (pause_button, resume_button, files_button):
+            for button in (pause_button, resume_button, files_button, tracker_button):
                 button.state(["disabled"])
             return
         status = handle.status()
@@ -152,6 +262,7 @@ def main():
         pause_button.state(["disabled"] if paused else ["!disabled"])
         resume_button.state(["!disabled"] if paused else ["disabled"])
         files_button.state(["!disabled"] if status.has_metadata else ["disabled"])
+        tracker_button.state(["disabled"] if handle in rechecking else ["!disabled"])
         files_summary = "Ожидание метаданных"
         if status.has_metadata:
             priorities = handle.get_file_priorities()
@@ -173,12 +284,19 @@ def main():
         )
 
     def refresh():
+        for alert in session.pop_alerts():
+            if isinstance(alert, lt.torrent_checked_alert) and alert.handle in rechecking:
+                rechecking.remove(alert.handle)
+                if not alert.handle.status().flags & lt.torrent_flags.paused:
+                    alert.handle.force_reannounce()
         for row, handle in downloads.items():
             status = handle.status()
             if status.errc.value():
                 detail = status.errc.message()
             elif status.flags & lt.torrent_flags.paused:
                 detail = "На паузе"
+            elif handle in rechecking:
+                detail = "Проверка файлов"
             elif status.is_seeding:
                 detail = "Раздаётся"
             elif status.is_finished:
@@ -225,6 +343,9 @@ def main():
     info_panel = ttk.LabelFrame(panel, text="Подробности", padding=8)
     info_panel.grid(row=7, columnspan=2, sticky="ew")
     ttk.Label(info_panel, textvariable=details, wraplength=730).pack(anchor="w")
+    tracker_button = ttk.Button(panel, text="Обновить трекер", command=update_tracker)
+    tracker_button.grid(row=8, columnspan=2, sticky="w", pady=(8, 0))
+    restore_downloads()
     refresh()
     window.mainloop()
 
